@@ -425,6 +425,60 @@ pub mod neon {
             }
         }
 
+        /// One step of the depth loop of the kernels four vectors tall, as one
+        /// assembly block: the rhs, the lhs loaded with one `ld1`, then the
+        /// multiply-adds column by column into `accum`. Returns whether it ran; the
+        /// kernel falls back to `load` and `mul_add_lane` when it did not.
+        ///
+        /// Written out for the reason given at the f64 kernel's `step`.
+        #[cfg(not(miri))]
+        #[inline(always)]
+        pub unsafe fn step<const MR_DIV_N: usize, const NR_DIV_N: usize>(
+            accum: *mut Pack,
+            lhs: *const f32,
+            rhs: *const f32,
+        ) -> bool {
+            use core::arch::asm;
+            macro_rules! column {
+                ($a0: literal, $a1: literal, $a2: literal, $a3: literal, $b: literal, $lane: literal) => {
+                    gemm_common::__neon_column!("4s", "s", $a0, $a1, $a2, $a3, $b, $lane)
+                };
+            }
+            match (MR_DIV_N, NR_DIV_N) {
+                (4, 1) => {
+                    let accum = accum as *mut [float32x4_t; 16];
+                    let [mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10, mut a11, mut a12, mut a13, mut a14, mut a15] =
+                        accum.read_unaligned();
+                    asm!(
+                        "ldr {b0:q}, [{rhs}]",
+                        "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{lhs}]",
+                        column!("a0", "a1", "a2", "a3", "b0", 0),
+                        column!("a4", "a5", "a6", "a7", "b0", 1),
+                        column!("a8", "a9", "a10", "a11", "b0", 2),
+                        column!("a12", "a13", "a14", "a15", "b0", 3),
+                        lhs = in(reg) lhs,
+                        rhs = in(reg) rhs,
+                        b0 = out(vreg) _,
+                        a0 = inout(vreg) a0, a1 = inout(vreg) a1, a2 = inout(vreg) a2, a3 = inout(vreg) a3,
+                        a4 = inout(vreg) a4, a5 = inout(vreg) a5, a6 = inout(vreg) a6, a7 = inout(vreg) a7,
+                        a8 = inout(vreg) a8, a9 = inout(vreg) a9, a10 = inout(vreg) a10, a11 = inout(vreg) a11,
+                        a12 = inout(vreg) a12, a13 = inout(vreg) a13, a14 = inout(vreg) a14, a15 = inout(vreg) a15,
+                        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                    accum.write_unaligned([a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15]);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        #[cfg(miri)]
+        #[inline(always)]
+        pub unsafe fn step<const MR_DIV_N: usize, const NR_DIV_N: usize>(_: *mut Pack, _: *const f32, _: *const f32) -> bool {
+            false
+        }
+
         microkernel!(["neon"], 4, x1x1, 1, 1);
         microkernel!(["neon"], 4, x1x2, 1, 2);
         microkernel!(["neon"], 4, x1x3, 1, 3);

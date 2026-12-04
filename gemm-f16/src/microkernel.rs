@@ -58,6 +58,12 @@ pub mod neonfp16 {
             ))
         }
 
+        /// These kernels have no step of their own: see the f64 kernel's `step`.
+        #[inline(always)]
+        pub unsafe fn step<const MR_DIV_N: usize, const NR_DIV_N: usize>(_: *mut Pack, _: *const half::f16, _: *const half::f16) -> bool {
+            false
+        }
+
         pub unsafe fn load<const MR_DIV_N: usize>(dst: *mut Pack, ptr: *const half::f16) {
             use core::arch::aarch64::*;
             let ptr = ptr as *const f32;
