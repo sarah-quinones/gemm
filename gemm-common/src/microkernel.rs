@@ -56,6 +56,24 @@ pub type HMicroKernelFn<T> = unsafe fn(
 // [ d::<2>, e::<2>, f::<2>, ],
 // ],
 // ]
+
+/// The multiply-adds of one column of a NEON kernel four vectors tall, as assembly
+/// text: the lhs vectors in `v0`-`v3` times lane `$lane` of the operand named `$b`,
+/// added to the operands named `$a0`..`$a3`. `$arr` is a register's arrangement
+/// (`"2d"`, `"4s"`) and `$el` the element of a lane (`"d"`, `"s"`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __neon_column {
+    ($arr: literal, $el: literal, $a0: literal, $a1: literal, $a2: literal, $a3: literal, $b: literal, $lane: literal) => {
+        ::core::concat!(
+            "fmla {", $a0, ":v}.", $arr, ", v0.", $arr, ", {", $b, ":v}.", $el, "[", $lane, "]\n",
+            "fmla {", $a1, ":v}.", $arr, ", v1.", $arr, ", {", $b, ":v}.", $el, "[", $lane, "]\n",
+            "fmla {", $a2, ":v}.", $arr, ", v2.", $arr, ", {", $b, ":v}.", $el, "[", $lane, "]\n",
+            "fmla {", $a3, ":v}.", $arr, ", v3.", $arr, ", {", $b, ":v}.", $el, "[", $lane, "]",
+        )
+    };
+}
+
 #[macro_export]
 macro_rules! __one {
     (
@@ -471,6 +489,11 @@ macro_rules! microkernel {
                         debug_assert_eq!(self.rhs_cs, 1);
                         let packed_lhs = self.packed_lhs.wrapping_offset(iter as isize * self.lhs_cs);
                         let packed_rhs = self.packed_rhs.wrapping_offset(iter as isize * self.rhs_rs);
+
+                        // The kernel's module may run the whole step itself.
+                        if step::<$mr_div_n, $nr_div_n>(self.accum, packed_lhs, packed_rhs) {
+                            return;
+                        }
 
                         load::<$mr_div_n>(self.lhs, packed_lhs);
 

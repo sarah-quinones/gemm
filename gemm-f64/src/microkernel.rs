@@ -403,6 +403,85 @@ pub mod neon {
             }
         }
 
+        /// One step of the depth loop of the kernels four vectors tall, as one
+        /// assembly block: the rhs, the lhs loaded with one `ld1`, then the
+        /// multiply-adds column by column into `accum`. Returns whether it ran; the
+        /// kernel falls back to `load` and `mul_add_lane` when it did not.
+        ///
+        /// Written out because the shape of this loop decides its speed and the
+        /// compiler does not keep it: `vld1q_f64_x4` is one `ld1` with Rust 1.94 and
+        /// two `ldp` since 1.95, and where each unrolled step's loads go changes
+        /// too. The order matters: an Apple M4 wants the `ld1`, 8% faster than
+        /// the pairs, and a Cortex-A76 wants the rhs loaded before the lhs, 7%
+        /// faster than after it. Neither minds the other's choice.
+        #[cfg(not(miri))]
+        #[inline(always)]
+        pub unsafe fn step<const MR_DIV_N: usize, const NR_DIV_N: usize>(
+            accum: *mut Pack,
+            lhs: *const f64,
+            rhs: *const f64,
+        ) -> bool {
+            use core::arch::asm;
+            macro_rules! column {
+                ($a0: literal, $a1: literal, $a2: literal, $a3: literal, $b: literal, $lane: literal) => {
+                    gemm_common::__neon_column!("2d", "d", $a0, $a1, $a2, $a3, $b, $lane)
+                };
+            }
+            match (MR_DIV_N, NR_DIV_N) {
+                (4, 1) => {
+                    let accum = accum as *mut [float64x2_t; 8];
+                    let [mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7] = accum.read_unaligned();
+                    asm!(
+                        "ldr {b0:q}, [{rhs}]",
+                        "ld1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [{lhs}]",
+                        column!("a0", "a1", "a2", "a3", "b0", 0),
+                        column!("a4", "a5", "a6", "a7", "b0", 1),
+                        lhs = in(reg) lhs,
+                        rhs = in(reg) rhs,
+                        b0 = out(vreg) _,
+                        a0 = inout(vreg) a0, a1 = inout(vreg) a1, a2 = inout(vreg) a2, a3 = inout(vreg) a3,
+                        a4 = inout(vreg) a4, a5 = inout(vreg) a5, a6 = inout(vreg) a6, a7 = inout(vreg) a7,
+                        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                    accum.write_unaligned([a0, a1, a2, a3, a4, a5, a6, a7]);
+                    true
+                }
+                (4, 2) => {
+                    let accum = accum as *mut [float64x2_t; 16];
+                    let [mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10, mut a11, mut a12, mut a13, mut a14, mut a15] =
+                        accum.read_unaligned();
+                    asm!(
+                        "ldp {b0:q}, {b1:q}, [{rhs}]",
+                        "ld1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [{lhs}]",
+                        column!("a0", "a1", "a2", "a3", "b0", 0),
+                        column!("a4", "a5", "a6", "a7", "b0", 1),
+                        column!("a8", "a9", "a10", "a11", "b1", 0),
+                        column!("a12", "a13", "a14", "a15", "b1", 1),
+                        lhs = in(reg) lhs,
+                        rhs = in(reg) rhs,
+                        b0 = out(vreg) _,
+                        b1 = out(vreg) _,
+                        a0 = inout(vreg) a0, a1 = inout(vreg) a1, a2 = inout(vreg) a2, a3 = inout(vreg) a3,
+                        a4 = inout(vreg) a4, a5 = inout(vreg) a5, a6 = inout(vreg) a6, a7 = inout(vreg) a7,
+                        a8 = inout(vreg) a8, a9 = inout(vreg) a9, a10 = inout(vreg) a10, a11 = inout(vreg) a11,
+                        a12 = inout(vreg) a12, a13 = inout(vreg) a13, a14 = inout(vreg) a14, a15 = inout(vreg) a15,
+                        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                    accum.write_unaligned([a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15]);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        #[cfg(miri)]
+        #[inline(always)]
+        pub unsafe fn step<const MR_DIV_N: usize, const NR_DIV_N: usize>(_: *mut Pack, _: *const f64, _: *const f64) -> bool {
+            false
+        }
+
         microkernel_fn_array! {
             [x1x1, x1x2, x1x3, x1x4, ],
             [x2x1, x2x2, x2x3, x2x4, ],
