@@ -1015,7 +1015,7 @@ macro_rules! gemm_def {
                 if $crate::feature_detected!("avx512f") {
                     return avx512f::gemm_basic;
                 }
-                if $crate::feature_detected!("fma") {
+                if $crate::simd::V3::try_new().is_some() {
                     fma::gemm_basic
                 } else {
                     scalar::gemm_basic
@@ -1124,7 +1124,7 @@ macro_rules! gemm_cplx_def {
                 if $crate::feature_detected!("avx512f") {
                     return avx512f_cplx::gemm_basic_cplx;
                 }
-                if $crate::feature_detected!("fma") {
+                if $crate::simd::V3::try_new().is_some() {
                     return fma_cplx::gemm_basic_cplx;
                 }
             }
