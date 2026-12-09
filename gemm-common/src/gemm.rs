@@ -62,6 +62,72 @@ thread_local! {
     ));
 }
 
+#[cfg(feature = "std")]
+thread_local! {
+    static PACKING_BUFFER: core::cell::Cell<Option<dyn_stack::MemBuffer>> =
+        const { core::cell::Cell::new(None) };
+    static PACKED_LHS_FLAGS: core::cell::Cell<alloc::vec::Vec<bool>> =
+        const { core::cell::Cell::new(alloc::vec::Vec::new()) };
+}
+
+/// Scratch of one product that is taken from a cache of the calling thread
+/// and put back when it is dropped, so that the products of one thread reuse
+/// one allocation. A product that runs while another one on the same thread
+/// holds the scratch (a job that rayon runs on a waiting thread) finds the
+/// cache empty and allocates its own.
+struct ThreadScratch<T: Default + 'static> {
+    value: T,
+    #[cfg(feature = "std")]
+    cache: &'static std::thread::LocalKey<core::cell::Cell<T>>,
+}
+
+impl<T: Default + 'static> Drop for ThreadScratch<T> {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            let value = core::mem::take(&mut self.value);
+            let _ = self.cache.try_with(|c| c.set(value));
+        }
+    }
+}
+
+impl ThreadScratch<Option<dyn_stack::MemBuffer>> {
+    /// A buffer that holds `req` at any alignment of its start.
+    fn packing_buffer(req: StackReq) -> Self {
+        let bytes = req.unaligned_bytes_required();
+        #[cfg(feature = "std")]
+        let cached = PACKING_BUFFER.with(|c| c.take());
+        #[cfg(not(feature = "std"))]
+        let cached: Option<dyn_stack::MemBuffer> = None;
+        let buffer = match cached {
+            Some(buffer) if buffer.len() >= bytes => buffer,
+            _ => dyn_stack::MemBuffer::new(StackReq::new_aligned::<u8>(bytes, CACHELINE_ALIGN)),
+        };
+        Self {
+            value: Some(buffer),
+            #[cfg(feature = "std")]
+            cache: &PACKING_BUFFER,
+        }
+    }
+}
+
+impl ThreadScratch<alloc::vec::Vec<bool>> {
+    /// `len` flags, all `false`.
+    fn packed_lhs_flags(len: usize) -> Self {
+        #[cfg(feature = "std")]
+        let mut flags = PACKED_LHS_FLAGS.with(|c| c.take());
+        #[cfg(not(feature = "std"))]
+        let mut flags = alloc::vec::Vec::new();
+        flags.clear();
+        flags.resize(len, false);
+        Self {
+            value: flags,
+            #[cfg(feature = "std")]
+            cache: &PACKED_LHS_FLAGS,
+        }
+    }
+}
+
 pub trait Conj: Copy {
     fn conj(self) -> Self;
 }
@@ -434,7 +500,7 @@ pub unsafe fn gemm_basic_generic<
             },
             simd_align,
         );
-        Some(dyn_stack::MemBuffer::new(rhs_req.and(lhs_req)))
+        Some(ThreadScratch::packing_buffer(rhs_req.and(lhs_req)))
     } else {
         None
     };
@@ -446,7 +512,7 @@ pub unsafe fn gemm_basic_generic<
     ));
 
     let mut packed_storage = mem.as_mut().map(|mem| {
-        let stack = DynStack::new(mem);
+        let stack = DynStack::new(mem.value.as_mut().unwrap());
         let (rhs, stack) = stack.make_aligned_uninit::<T>(
             if do_pack_rhs {
                 packed_rhs_stride * (nc / NR)
@@ -487,8 +553,8 @@ pub unsafe fn gemm_basic_generic<
     let packed_rhs_rs = if do_pack_rhs { NR as isize } else { rhs_rs };
     let packed_rhs_cs = if do_pack_rhs { 1 } else { rhs_cs };
 
-    let mut did_pack_lhs = alloc::vec![false; mc / MR];
-    let did_pack_lhs = Ptr((&mut *did_pack_lhs) as *mut _);
+    let mut did_pack_lhs = ThreadScratch::packed_lhs_flags(mc / MR);
+    let did_pack_lhs = Ptr((&mut *did_pack_lhs.value) as *mut _);
 
     let mut col_outer = 0;
     while col_outer != n {
@@ -651,9 +717,9 @@ pub unsafe fn gemm_basic_generic<
 
             let func = move |tid, packed_lhs: Ptr<T>| {
                 let mut did_pack_lhs_storage =
-                    alloc::vec![false; if tid > 0 { mc / MR } else { 0 }];
+                    ThreadScratch::packed_lhs_flags(if tid > 0 { mc / MR } else { 0 });
                 let did_pack_lhs = if tid > 0 {
-                    &mut *did_pack_lhs_storage
+                    &mut *did_pack_lhs_storage.value
                 } else {
                     &mut *({ did_pack_lhs }.0)
                 };
